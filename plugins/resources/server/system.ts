@@ -10,6 +10,7 @@ import {
   type Snapshot,
 } from "../shared/contracts";
 import { run } from "./exec";
+import { WINDOWS_NAMES, splitWindowsArgs, windowsProbe, windowsSwap, type WinProbe } from "./windows";
 
 type Memory = Pick<Snapshot, "memory" | "swap">;
 type CpuTimes = { busy: number; total: number; steal: number };
@@ -80,6 +81,10 @@ export function startSampler(): () => void {
 
 async function memory(): Promise<Memory> {
   const totalBytes = os.totalmem();
+  // Windows: free memory counts the standby cache, as Task Manager's "Available"; swap is the
+  // page file, read by the process probe
+  if (process.platform === "win32")
+    return { memory: { totalBytes, usedBytes: totalBytes - os.freemem() }, swap: windowsSwap() };
   if (process.platform === "linux") {
     const m: Record<string, number> = {};
     for (const match of (await readFile("/proc/meminfo", "utf8")).matchAll(/^(\w+):\s+(\d+)/gm))
@@ -149,7 +154,22 @@ async function disks(): Promise<Snapshot["disks"]> {
   return parseDf(text, readOnly, process.platform);
 }
 
-const INTERPRETER = /^(node|bun|deno|python[\d.]*|Python|ruby|perl|php|java)$/;
+const INTERPRETER = /^(node|bun|deno|python[\d.]*w?|Python|ruby|perl|php|javaw?)$/;
+// entry points named after their role: the folder they're in names the tool
+const GENERIC_SCRIPT = /^(index|main|cli|server|run|app|start|__main__)$/;
+const BUILD_FOLDER = /^(dist|build|lib|src|bin|out|esm|cjs|scripts?|\.bin)$/;
+
+/** "…/@playwright/mcp/cli.js" -> "@playwright/mcp", "…/tsserver.js" -> "tsserver". */
+export function scriptName(file: string): string {
+  const parts = file.split(/[\\/]+/).filter((part) => part && part !== "." && part !== "..");
+  const name = (parts.pop() ?? "").replace(/\.(m?js|cjs|m?ts|pyw?|rb|pl|php|exe)$/i, "");
+  if (!GENERIC_SCRIPT.test(name)) return name;
+  while (parts.length > 1 && BUILD_FOLDER.test(parts.at(-1)!)) parts.pop();
+  const folder = parts.pop()?.replace(/^\./, "");
+  if (!folder) return name;
+  const scope = parts.at(-1);
+  return scope?.startsWith("@") ? `${scope}/${folder}` : folder;
+}
 const VERSION = /^\d+(\.\d+)+$/;
 // java options whose value is the next word
 const JAVA_VALUE_OPTIONS = new Set([
@@ -180,20 +200,35 @@ export function processName(command: string, args: string): string {
         ? argv0
         : path.basename(path.dirname(path.dirname(command.trim()))) || exe;
   }
+  // Linux cuts comm to 15 characters: "openclaw-gatewa" is "openclaw-gateway" in argv[0]
+  const argv0 = path.basename(words[0] ?? "");
+  if (exe.length === 15 && argv0.length > 15 && argv0.startsWith(exe)) exe = argv0;
+  return interpreterTarget(exe, words.slice(1));
+}
+
+/** For an interpreter, the script or main class it runs; anything else keeps its own name. */
+function interpreterTarget(exe: string, rest: string[]): string {
   if (!INTERPRETER.test(exe)) return exe;
-  const rest = words.slice(1);
   for (let i = 0; i < rest.length; i++) {
     const w = rest[i];
-    if (exe === "java") {
+    if (exe === "java" || exe === "javaw") {
       if (w === "-jar" && rest[i + 1]) return path.basename(rest[i + 1]);
       if (JAVA_VALUE_OPTIONS.has(w)) i++;
       // option values ("java.base/java.lang=ALL-UNNAMED") have / or =; a main class has neither
       else if (!w.startsWith("-") && !/[=/]/.test(w)) return w.split(".").pop() || exe;
       continue;
     }
-    if (!w.startsWith("-")) return path.basename(w).replace(/\.(m?js|cjs|ts|py|rb|pl|php)$/, "") || exe;
+    if (!w.startsWith("-")) return scriptName(w) || exe;
   }
   return exe;
+}
+
+/** Windows: "node" with its command line becomes the script it runs; known names get a label. */
+export function windowsProcessName(name: string, commandLine: string): string {
+  const known = WINDOWS_NAMES[name.toLowerCase()];
+  if (known) return known;
+  if (!commandLine) return name;
+  return interpreterTarget(name, splitWindowsArgs(commandLine).slice(1));
 }
 
 /** Groups an app's helper processes under the app: "Google Chrome Helper (Renderer)" -> "Google Chrome". */
@@ -253,7 +288,60 @@ export function parseLinuxTop(text: string): Map<number, number> {
   return result;
 }
 
-async function processes(): Promise<Pick<Snapshot, "topCpu" | "topMemory" | "apps">> {
+export const topBy = (all: ProcessInfo[], key: "cpuPct" | "memBytes") =>
+  [...all].sort((a, b) => b[key] - a[key]).slice(0, 12);
+
+export function groupApps(all: ProcessInfo[]): App[] {
+  const groups = new Map<string, App>();
+  for (const p of all) {
+    const name = appName(p.name);
+    const g = groups.get(name);
+    groups.set(name, { name, count: (g?.count ?? 0) + 1, memBytes: (g?.memBytes ?? 0) + p.memBytes });
+  }
+  return [...groups.values()].sort((a, b) => b.memBytes - a.memBytes).slice(0, 10);
+}
+
+type Processes = Pick<Snapshot, "topCpu" | "topMemory" | "apps" | "processCount">;
+
+const summarize = (all: ProcessInfo[]): Processes => ({
+  processCount: all.length,
+  topCpu: topBy(all, "cpuPct"),
+  topMemory: topBy(all, "memBytes"),
+  apps: groupApps(all),
+});
+
+let vmBytes: number | null = null;
+
+/** Memory the WSL VM holds on this Windows host, from the latest probe. */
+export const wslVmBytes = () => vmBytes;
+
+function windowsProcesses(probe: WinProbe): Processes {
+  // a VM left over from an earlier session can hold memory next to the current one
+  const vms = probe.processes.filter((p) => p.name.toLowerCase() === "vmmemwsl");
+  vmBytes = vms.length ? vms.reduce((sum, p) => sum + p.memBytes, 0) : null;
+  const user = os.userInfo().username;
+  return summarize(
+    probe.processes.map((p) => ({
+      pid: p.pid,
+      name: windowsProcessName(p.name, p.commandLine),
+      // session 0 holds services; reading the real owner needs admin rights
+      user: p.session === 0 ? "SYSTEM" : user,
+      cpuPct: p.cpuPct,
+      memBytes: p.memBytes,
+    })),
+  );
+}
+
+function windowsDisks(probe: WinProbe): Snapshot["disks"] {
+  return probe.disks.map((d) => ({
+    mount: d.mount,
+    totalBytes: d.totalBytes,
+    usedBytes: d.totalBytes - d.totalFreeBytes,
+    freeBytes: d.freeBytes,
+  }));
+}
+
+async function processes(): Promise<Processes> {
   const mac = process.platform === "darwin";
   const [psText, argsText, footprints, recentCpu] = await Promise.all([
     run("ps", ["-axo", "pid=,ppid=,pcpu=,rss=,user=,comm="]),
@@ -282,15 +370,7 @@ async function processes(): Promise<Pick<Snapshot, "topCpu" | "topMemory" | "app
       cpuPct: recentCpu.get(p.pid) ?? p.cpuPct,
       memBytes: footprints.get(p.pid) ?? p.rssBytes,
     }));
-  const top = (key: "cpuPct" | "memBytes") => [...all].sort((a, b) => b[key] - a[key]).slice(0, 12);
-  const groups = new Map<string, App>();
-  for (const p of all) {
-    const name = appName(p.name);
-    const g = groups.get(name);
-    groups.set(name, { name, count: (g?.count ?? 0) + 1, memBytes: (g?.memBytes ?? 0) + p.memBytes });
-  }
-  const apps = [...groups.values()].sort((a, b) => b.memBytes - a.memBytes).slice(0, 10);
-  return { topCpu: top("cpuPct"), topMemory: top("memBytes"), apps };
+  return summarize(all);
 }
 
 export async function summary(): Promise<{
@@ -303,15 +383,24 @@ export async function summary(): Promise<{
 }
 
 /** Everything but Docker. A failing part comes back empty rather than failing the whole view. */
-export async function systemSnapshot(): Promise<Omit<Snapshot, "docker">> {
+export async function systemSnapshot(): Promise<Omit<Snapshot, "docker" | "wsl">> {
+  const empty: Processes = { processCount: 0, topCpu: [], topMemory: [], apps: [] };
+  // Windows: one probe answers both; elsewhere ps/top and df run side by side
+  const probe =
+    process.platform === "win32"
+      ? windowsProbe().catch((error) => (console.error("windows probe:", error), null))
+      : null;
   const [mem, diskList, procs] = await Promise.all([
     lastMemory ?? memory(),
-    disks().catch((error) => (console.error("disks:", error), [])),
-    processes().catch(
-      (error) => (console.error("processes:", error), { topCpu: [], topMemory: [], apps: [] }),
-    ),
+    probe
+      ? probe.then((p) => (p ? windowsDisks(p) : []))
+      : disks().catch((error) => (console.error("disks:", error), [])),
+    probe
+      ? probe.then((p) => (p ? windowsProcesses(p) : empty))
+      : processes().catch((error) => (console.error("processes:", error), empty)),
   ]);
   const [l1, l5, l15] = os.loadavg();
+  const swap = probe ? ((await probe)?.swap ?? mem.swap) : mem.swap;
   return {
     takenAt: Date.now(),
     host: {
@@ -325,6 +414,7 @@ export async function systemSnapshot(): Promise<Omit<Snapshot, "docker">> {
     stealPct: lastCpu?.stealPct ?? null,
     load: [l1, l5, l15],
     ...mem,
+    swap,
     disks: diskList,
     ...procs,
     history: [...history],

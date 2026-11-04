@@ -64,6 +64,45 @@ const docker = z.discriminatedUnion("available", [
   }),
 ]);
 
+const usedOf = z.object({ totalBytes: bytes, usedBytes: bytes });
+
+// a WSL distro; details only for running ones, which are probed without being started
+const wslDistro = z.object({
+  name: z.string(),
+  state: z.string(),
+  version: z.number().int(),
+  isDefault: z.boolean(),
+  error: z.string().nullable(),
+  details: z
+    .object({
+      kernel: z.string(),
+      uptimeSec: z.number(),
+      cpuCount: z.number().int(),
+      // over the last half second, from top
+      cpuPct: z.number().nullable(),
+      load: z.tuple([z.number(), z.number(), z.number()]),
+      // WSL 2 distros share one VM: memory, swap and CPU are the VM's
+      memory: usedOf,
+      swap: usedOf.nullable(),
+      disk: z.object({ mount: z.string(), totalBytes: bytes, usedBytes: bytes, freeBytes: bytes }).nullable(),
+      processCount: z.number().int(),
+      topCpu: z.array(processInfo),
+      topMemory: z.array(processInfo),
+      apps: z.array(app),
+    })
+    .nullable(),
+});
+
+const wsl = z.discriminatedUnion("available", [
+  z.object({ available: z.literal(false), reason: z.string() }),
+  z.object({
+    available: z.literal(true),
+    // what the WSL VM takes from Windows (vmmemWSL), running distros or not
+    vmBytes: bytes.nullable(),
+    distros: z.array(wslDistro),
+  }),
+]);
+
 const snapshotSchema = z.object({
   // when the host numbers were collected; they're served from a cache refreshed in the background
   takenAt: z.number(),
@@ -82,11 +121,14 @@ const snapshotSchema = z.object({
   memory: z.object({ totalBytes: bytes, usedBytes: bytes }),
   swap: z.object({ totalBytes: bytes, usedBytes: bytes }).nullable(),
   disks: z.array(z.object({ mount: z.string(), totalBytes: bytes, usedBytes: bytes, freeBytes: bytes })),
+  processCount: z.number().int(),
   topCpu: z.array(processInfo),
   topMemory: z.array(processInfo),
   apps: z.array(app),
   history: z.array(sample),
   docker,
+  // Windows hosts: the WSL distros next to it; null elsewhere
+  wsl: wsl.nullable(),
 });
 
 export type Snapshot = z.infer<typeof snapshotSchema>;
@@ -95,6 +137,8 @@ export type App = z.infer<typeof app>;
 export type Sample = z.infer<typeof sample>;
 export type Container = z.infer<typeof container>;
 export type DockerProject = z.infer<typeof project>;
+export type WslSnapshot = z.infer<typeof wsl>;
+export type WslDistro = z.infer<typeof wslDistro>;
 
 /** CPU and memory only, from the background sampler: cheap enough for the sidebar to poll. */
 export const summaryRpc = defineRpc({
@@ -134,5 +178,22 @@ export const dockerActionRpc = defineRpc({
 export const signalProcessRpc = defineRpc({
   name: "resources.process.signal",
   input: z.object({ pid: z.number().int().min(2), signal: z.enum(["SIGTERM", "SIGKILL"]) }),
+  output: z.object({ message: z.string() }),
+});
+
+const distroName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/);
+
+export const wslActionRpc = defineRpc({
+  name: "resources.wsl",
+  input: z.discriminatedUnion("kind", [
+    z.object({
+      kind: z.literal("signal"),
+      distro: distroName,
+      pid: z.number().int().min(2),
+      signal: z.enum(["SIGTERM", "SIGKILL"]),
+    }),
+    // stops every distro and the VM: `wsl --shutdown`
+    z.object({ kind: z.literal("shutdown") }),
+  ]),
   output: z.object({ message: z.string() }),
 });

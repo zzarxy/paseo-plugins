@@ -4,10 +4,13 @@ import {
   signalProcessRpc,
   snapshotRpc,
   summaryRpc,
+  wslActionRpc,
   type Snapshot,
 } from "./shared/contracts";
 import { dockerAction, dockerSnapshot } from "./server/docker";
-import { startSampler, summary, systemSnapshot } from "./server/system";
+import { startSampler, summary, systemSnapshot, wslVmBytes } from "./server/system";
+import { stopWindowsWorker } from "./server/windows";
+import { wslShutdown, wslSignal, wslSnapshot } from "./server/wsl";
 
 /**
  * Serves the last value at once and refreshes it in the background once it's older than
@@ -53,11 +56,17 @@ export default function contribute(server: PluginServerContext) {
   // `top` (process memory on macOS, recent CPU on Linux) takes about a second: refresh every 5 s at most
   const system = cachedSource(systemSnapshot, 5_000);
   const docker = cachedSource(dockerSnapshot, 8_000);
+  const windows = process.platform === "win32";
+  // reads the VM's size from the latest system probe, so it runs after it
+  const wsl = cachedSource(() => wslSnapshot(wslVmBytes()), 8_000);
 
   server.handle(summaryRpc, () => summary());
   server.handle(snapshotRpc, async (): Promise<Snapshot> => {
     const [s, d] = await Promise.all([system.get(), docker.get()]);
-    return { ...s, docker: d };
+    const w = windows
+      ? await wsl.get().catch((error) => ({ available: false as const, reason: String(error) }))
+      : null;
+    return { ...s, docker: d, wsl: w };
   });
   server.handle(dockerActionRpc, async (input) => {
     const done = dockerAction(input).then(async (result) => {
@@ -93,5 +102,14 @@ export default function contribute(server: PluginServerContext) {
     await system.reload(5_000);
     return { message: `Sent ${signal} to ${pid}` };
   });
-  return () => stopSampler();
+  server.handle(wslActionRpc, async (input) => {
+    const result =
+      input.kind === "shutdown" ? await wslShutdown() : await wslSignal(input.distro, input.pid, input.signal);
+    await Promise.all([wsl.reload(5_000), system.reload(5_000)]);
+    return result;
+  });
+  return () => {
+    stopSampler();
+    stopWindowsWorker();
+  };
 }
