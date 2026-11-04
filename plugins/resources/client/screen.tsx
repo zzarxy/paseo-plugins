@@ -400,32 +400,32 @@ function WslSection({
   const c = theme.colors;
   const running = w.distros.filter((d) => d.state === "Running");
   const held = w.vmBytes ? memory(w.vmBytes) : null;
+  // each Windows account has its own WSL VM: `wsl --shutdown` stops only this account's, while
+  // vmmemWSL counts every account's (an isolated distro under another user, say)
   const shutdown = () =>
     ask({
       title: "Shut down WSL",
-      message: `Stops ${running.length ? running.map((d) => d.name).join(", ") : "the idle WSL VM"}${
-        held ? ` and gives its ${held} back to Windows` : ""
-      }. Programs inside are killed; a distro starts again when you open it.`,
+      message: `Stops ${running.map((d) => d.name).join(", ")} and this account's WSL VM. Programs inside are killed; a distro starts again when you open it. WSL of other Windows accounts keeps running.`,
       actions: [{ label: "Shut down", danger: true, run: () => action({ kind: "shutdown" }) }],
     });
   const vmLine = held
     ? running.length
-      ? `The WSL VM holds ${held} of Windows memory.`
-      : `No distro is running, yet the WSL VM still holds ${held}. Shutting WSL down gives it back.`
+      ? `WSL VMs hold ${held} of Windows memory, other Windows accounts' included.`
+      : `Your distros are stopped; the ${held} WSL holds belongs to other Windows accounts.`
     : running.length
       ? null
-      : "The WSL VM isn't running.";
+      : "No WSL VM is running.";
   return (
     <Section
       theme={theme}
       title="WSL"
       trailing={
-        held || running.length ? (
+        running.length ? (
           <Button theme={theme} icon="Power" danger label="Shut down WSL" onPress={shutdown} />
         ) : undefined
       }
     >
-      {vmLine ? <Text style={{ color: held && !running.length ? c.statusWarning : c.foregroundMuted }}>{vmLine}</Text> : null}
+      {vmLine ? <Text style={{ color: c.foregroundMuted }}>{vmLine}</Text> : null}
       {w.distros.length === 0 ? (
         <Text style={{ color: c.foregroundMuted }}>No distros installed.</Text>
       ) : (

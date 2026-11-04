@@ -97,7 +97,7 @@ const wsl = z.discriminatedUnion("available", [
   z.object({ available: z.literal(false), reason: z.string() }),
   z.object({
     available: z.literal(true),
-    // what the WSL VM takes from Windows (vmmemWSL), running distros or not
+    // what WSL VMs take from Windows (every vmmemWSL), other Windows accounts' included
     vmBytes: bytes.nullable(),
     distros: z.array(wslDistro),
   }),
