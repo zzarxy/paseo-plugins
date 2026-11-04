@@ -72,6 +72,8 @@ const wslDistro = z.object({
   state: z.string(),
   version: z.number().int(),
   isDefault: z.boolean(),
+  // the Windows account whose agent reported it (read-only, no actions); null: this account's own
+  via: z.string().nullable(),
   error: z.string().nullable(),
   details: z
     .object({

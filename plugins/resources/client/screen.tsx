@@ -342,7 +342,7 @@ function ProcessList({
   compact: boolean;
   topCpu: ProcessInfo[];
   topMemory: ProcessInfo[];
-  onOpen(p: ProcessInfo): void;
+  onOpen?(p: ProcessInfo): void;
   title?: string;
 }) {
   const [by, setBy] = useState<"cpu" | "memory">("cpu");
@@ -362,7 +362,7 @@ function ProcessList({
     >
       <List theme={theme}>
         {list.map((p) => (
-          <Row key={p.pid} theme={theme} onPress={() => open(p)}>
+          <Row key={p.pid} theme={theme} onPress={open ? () => open(p) : undefined}>
             <Text style={{ color: c.foreground, flex: 1 }} numberOfLines={1}>
               {p.name}
             </Text>
@@ -399,18 +399,20 @@ function WslSection({
   const action = useRpc(wslActionRpc);
   const c = theme.colors;
   const running = w.distros.filter((d) => d.state === "Running");
+  // only this account's own distros can be shut down from here
+  const mine = running.filter((d) => d.via === null);
   const held = w.vmBytes ? memory(w.vmBytes) : null;
   // each Windows account has its own WSL VM: `wsl --shutdown` stops only this account's, while
   // vmmemWSL counts every account's (an isolated distro under another user, say)
   const shutdown = () =>
     ask({
       title: "Shut down WSL",
-      message: `Stops ${running.map((d) => d.name).join(", ")} and this account's WSL VM. Programs inside are killed; a distro starts again when you open it. WSL of other Windows accounts keeps running.`,
+      message: `Stops ${mine.map((d) => d.name).join(", ")} and this account's WSL VM. Programs inside are killed; a distro starts again when you open it. WSL of other Windows accounts keeps running.`,
       actions: [{ label: "Shut down", danger: true, run: () => action({ kind: "shutdown" }) }],
     });
   const vmLine = held
     ? running.length
-      ? `WSL VMs hold ${held} of Windows memory, other Windows accounts' included.`
+      ? `WSL VMs hold ${held} of Windows memory in total, other Windows accounts' included.`
       : `Your distros are stopped; the ${held} WSL holds belongs to other Windows accounts.`
     : running.length
       ? null
@@ -420,7 +422,7 @@ function WslSection({
       theme={theme}
       title="WSL"
       trailing={
-        running.length ? (
+        mine.length ? (
           <Button theme={theme} icon="Power" danger label="Shut down WSL" onPress={shutdown} />
         ) : undefined
       }
@@ -431,17 +433,25 @@ function WslSection({
       ) : (
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
           {w.distros.map((d) => (
-            <DistroChip key={d.name} theme={theme} d={d} />
+            <DistroChip key={`${d.via ?? ""}/${d.name}`} theme={theme} d={d} />
           ))}
         </View>
       )}
-      {w.distros.some((d) => d.state !== "Running") ? (
+      {w.distros.some((d) => d.via === null && d.state !== "Running") ? (
         <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
           Stopped distros aren't looked into, so watching this screen never starts one.
         </Text>
       ) : null}
+      {w.distros.find((d) => d.via !== null && d.error) ? (
+        <Text style={{ color: c.statusWarning, fontSize: 12 }}>
+          {w.distros
+            .filter((d) => d.via !== null && d.error)
+            .map((d) => `${d.via}: ${d.error}`)
+            .join(" · ")}
+        </Text>
+      ) : null}
       {running.map((d) => (
-        <DistroDetails key={d.name} theme={theme} compact={compact} d={d} ask={ask} />
+        <DistroDetails key={`${d.via ?? ""}/${d.name}`} theme={theme} compact={compact} d={d} ask={ask} />
       ))}
     </Section>
   );
@@ -471,8 +481,10 @@ function DistroChip({ theme, d }: { theme: PluginTheme; d: WslDistro }) {
         {d.name}
         <Text style={{ color: c.foregroundMuted }}>
           {" "}
-          · {d.state.toLowerCase()} · WSL {d.version}
+          · {d.state.toLowerCase()}
+          {d.state === "Unreachable" ? "" : ` · WSL ${d.version}`}
           {d.isDefault ? " · default" : ""}
+          {d.via && d.via !== d.name ? ` · account ${d.via}` : ""}
         </Text>
       </Text>
     </View>
@@ -499,7 +511,10 @@ function DistroDetails({
         {d.name}: {d.error ?? "no data"}
       </Text>
     );
-  const open = (p: ProcessInfo) =>
+  // another account's distro is read-only: its agent has no way to signal a process
+  const open = d.via
+    ? undefined
+    : (p: ProcessInfo) =>
     ask({
       title: `${p.name} (${p.pid}) in ${d.name}`,
       message: `Owned by ${p.user}. Terminate asks it to exit; Force quit kills it immediately. Sent as your default WSL user, so root's processes refuse.`,
@@ -533,6 +548,7 @@ function DistroDetails({
         </Text>
         <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
           {count(x.processCount, "process")} · up {duration(x.uptimeSec)} · kernel {x.kernel}
+          {d.via ? ` · account ${d.via}, read-only` : ""}
         </Text>
       </View>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>

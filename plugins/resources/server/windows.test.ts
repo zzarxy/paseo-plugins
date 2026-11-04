@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { processName, scriptName, windowsProcessName } from "./system";
 import { parseWinProbe, splitWindowsArgs } from "./windows";
-import { parseDistroProbe, parseWslList, topCpuBusy } from "./wsl";
+import { readFileSync } from "node:fs";
+import { PROBE, parseAgents, parseDistroProbe, parseWslList, topCpuBusy } from "./wsl";
 
 test("windows probe lines become processes, disks and the page file", () => {
   const probe = parseWinProbe(
@@ -108,4 +109,31 @@ test("a distro probe leaves out its own shell", () => {
 test("overall CPU from top's last frame", () => {
   assert.equal(topCpuBusy("%Cpu(s):  1.0 us, 99.0 id\n%Cpu(s): 20.0 us, 75.0 id"), 25);
   assert.equal(topCpuBusy(""), null);
+});
+
+test("agents: only well-formed loopback entries are kept", () => {
+  const agent = (name: string, url: string) => ({ name, url, token: "t".repeat(24) });
+  const kept = parseAgents(
+    JSON.stringify({
+      agents: [
+        agent("kali-lab", "http://127.0.0.1:47831"),
+        agent("other", "http://localhost:1"),
+        agent("remote", "http://10.0.0.5:47831"), // the token must never leave this machine
+        agent("tls", "https://127.0.0.1:47831"),
+        agent("-bad", "http://127.0.0.1:1"),
+        { name: "notoken", url: "http://127.0.0.1:1" },
+      ],
+    }),
+  );
+  assert.deepEqual(
+    kept.map((a) => a.name),
+    ["kali-lab", "other"],
+  );
+  assert.deepEqual(parseAgents("not json"), []);
+  assert.deepEqual(parseAgents("{}"), []);
+});
+
+test("the Kali agent carries the same probe as the plugin", () => {
+  const agent = readFileSync(new URL("../agent/paseo-resources-agent.py", import.meta.url), "utf8");
+  assert.ok(agent.includes(PROBE), "run `npx tsx agent/gen.mts` after changing PROBE");
 });

@@ -1,4 +1,7 @@
 import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import type { WslDistro, WslSnapshot } from "../shared/contracts";
 import { groupApps, parseDf, parseLinuxTop, parsePs, processName, topBy } from "./system";
 
@@ -52,10 +55,10 @@ export function parseWslList(text: string): Pick<WslDistro, "name" | "state" | "
   return result;
 }
 
-const SEP = "@@paseo-resources@@";
+export const SEP = "@@paseo-resources@@";
 
 // One round trip per distro. The shell's own children ($$) are left out of the process list.
-const PROBE = [
+export const PROBE = [
   "echo $$",
   "uname -r",
   "cat /proc/meminfo",
@@ -128,16 +131,95 @@ export async function wslSnapshot(vmBytes: number | null): Promise<WslSnapshot> 
   }
   const distros = await Promise.all(
     list.map(async (d): Promise<WslDistro> => {
-      if (d.state !== "Running") return { ...d, details: null, error: null };
+      if (d.state !== "Running") return { ...d, via: null, details: null, error: null };
       try {
         const text = await wsl(["-d", d.name, "--exec", "sh", "-s"], PROBE);
-        return { ...d, details: parseDistroProbe(text), error: null };
+        return { ...d, via: null, details: parseDistroProbe(text), error: null };
       } catch (error) {
-        return { ...d, details: null, error: (error as Error).message };
+        return { ...d, via: null, details: null, error: (error as Error).message };
       }
     }),
   );
-  return { available: true, vmBytes, distros };
+  return { available: true, vmBytes, distros: [...distros, ...(await agentDistros())] };
+}
+
+/**
+ * Another Windows account's WSL (an isolated Kali, say) is a separate VM that wsl.exe of this
+ * account can't see. A small read-only agent inside it (agent/) serves the same probe on its
+ * 127.0.0.1, which WSL's localhost forwarding makes reachable from here. The config lists them:
+ * { "agents": [{ "name": "kali-lab", "url": "http://127.0.0.1:47831", "token": "…" }] }
+ */
+export const agentsFile = () =>
+  process.env.PASEO_RESOURCES_AGENTS_FILE ?? path.join(os.homedir(), ".paseo", "resources-agents.json");
+
+type Agent = { name: string; url: string; token: string };
+
+const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+/** Entries that are well-formed and loopback-only: the token is never sent to another machine. */
+export function parseAgents(text: string): Agent[] {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  const list = (raw as { agents?: unknown })?.agents;
+  if (!Array.isArray(list)) return [];
+  return list.filter((a): a is Agent => {
+    if (typeof a?.name !== "string" || typeof a.token !== "string" || typeof a.url !== "string") return false;
+    try {
+      const url = new URL(a.url);
+      return url.protocol === "http:" && LOOPBACK.has(url.hostname) && DISTRO_NAME.test(a.name);
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** Distro names are shown and sent back as arguments; they can't start with "-". */
+export const DISTRO_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+
+async function agentDistro(agent: Agent): Promise<WslDistro> {
+  const offline: WslDistro = {
+    name: agent.name,
+    state: "Unreachable",
+    version: 2,
+    isDefault: false,
+    via: agent.name,
+    details: null,
+    error: null,
+  };
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 8_000);
+  try {
+    const response = await fetch(new URL("/probe", agent.url), {
+      headers: { authorization: `Bearer ${agent.token}` },
+      signal: abort.signal,
+    });
+    if (response.status === 401) return { ...offline, error: "the agent refused the token" };
+    if (!response.ok) return { ...offline, error: `the agent answered ${response.status}` };
+    const body = (await response.json()) as { distro?: unknown; probe?: unknown };
+    if (typeof body.probe !== "string") return { ...offline, error: "unexpected agent reply" };
+    const details = parseDistroProbe(body.probe);
+    const distro = typeof body.distro === "string" && DISTRO_NAME.test(body.distro) ? body.distro : agent.name;
+    return {
+      ...offline,
+      name: distro,
+      state: "Running",
+      version: /WSL2/i.test(details.kernel) ? 2 : 1,
+      details,
+    };
+  } catch {
+    return offline; // not running, or the agent isn't installed yet
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function agentDistros(): Promise<WslDistro[]> {
+  const text = await readFile(agentsFile(), "utf8").catch(() => "");
+  return Promise.all(parseAgents(text).map(agentDistro));
 }
 
 
