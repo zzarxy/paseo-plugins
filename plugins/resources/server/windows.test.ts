@@ -3,7 +3,7 @@ import test from "node:test";
 import { processName, scriptName, windowsProcessName } from "./system";
 import { parseWinProbe, splitWindowsArgs } from "./windows";
 import { readFileSync } from "node:fs";
-import { PROBE, parseAgents, parseDistroProbe, parseWslList, topCpuBusy } from "./wsl";
+import { PROBE, parseAgents, parseHidden, parseDistroProbe, parseWslList, topCpuBusy } from "./wsl";
 
 test("windows probe lines become processes, disks and the page file", () => {
   const probe = parseWinProbe(
@@ -136,4 +136,10 @@ test("agents: only well-formed loopback entries are kept", () => {
 test("the Kali agent carries the same probe as the plugin", () => {
   const agent = readFileSync(new URL("../agent/paseo-resources-agent.py", import.meta.url), "utf8");
   assert.ok(agent.includes(PROBE), "run `npx tsx agent/gen.mts` after changing PROBE");
+});
+
+test("hidden distros come from the agents file", () => {
+  assert.deepEqual(parseHidden(JSON.stringify({ hide: ["Ubuntu", 3] })), ["Ubuntu"]);
+  assert.deepEqual(parseHidden("{}"), []);
+  assert.deepEqual(parseHidden("not json"), []);
 });

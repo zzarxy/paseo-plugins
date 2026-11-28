@@ -129,25 +129,30 @@ export async function wslSnapshot(vmBytes: number | null): Promise<WslSnapshot> 
   } catch (error) {
     return { available: false, reason: `WSL isn't set up: ${(error as Error).message}` };
   }
+  const config = await readFile(agentsFile(), "utf8").catch(() => "");
+  const hidden = new Set(parseHidden(config).map((n) => n.toLowerCase()));
   const distros = await Promise.all(
-    list.map(async (d): Promise<WslDistro> => {
-      if (d.state !== "Running") return { ...d, via: null, details: null, error: null };
-      try {
-        const text = await wsl(["-d", d.name, "--exec", "sh", "-s"], PROBE);
-        return { ...d, via: null, details: parseDistroProbe(text), error: null };
-      } catch (error) {
-        return { ...d, via: null, details: null, error: (error as Error).message };
-      }
-    }),
+    list
+      .filter((d) => !hidden.has(d.name.toLowerCase()))
+      .map(async (d): Promise<WslDistro> => {
+        if (d.state !== "Running") return { ...d, via: null, details: null, error: null };
+        try {
+          const text = await wsl(["-d", d.name, "--exec", "sh", "-s"], PROBE);
+          return { ...d, via: null, details: parseDistroProbe(text), error: null };
+        } catch (error) {
+          return { ...d, via: null, details: null, error: (error as Error).message };
+        }
+      }),
   );
-  return { available: true, vmBytes, distros: [...distros, ...(await agentDistros())] };
+  const remote = await Promise.all(parseAgents(config).map(agentDistro));
+  return { available: true, vmBytes, distros: [...distros, ...remote] };
 }
 
 /**
  * Another Windows account's WSL (an isolated Kali, say) is a separate VM that wsl.exe of this
  * account can't see. A small read-only agent inside it (agent/) serves the same probe on its
  * 127.0.0.1, which WSL's localhost forwarding makes reachable from here. The config lists them:
- * { "agents": [{ "name": "kali-lab", "url": "http://127.0.0.1:47831", "token": "…" }] }
+ * { "agents": [{ "name": "kali-lab", "url": "http://127.0.0.1:47831", "token": "…" }], "hide": ["Ubuntu"] }
  */
 export const agentsFile = () =>
   process.env.PASEO_RESOURCES_AGENTS_FILE ?? path.join(os.homedir(), ".paseo", "resources-agents.json");
@@ -217,9 +222,14 @@ async function agentDistro(agent: Agent): Promise<WslDistro> {
   }
 }
 
-async function agentDistros(): Promise<WslDistro[]> {
-  const text = await readFile(agentsFile(), "utf8").catch(() => "");
-  return Promise.all(parseAgents(text).map(agentDistro));
+/** `"hide": ["Ubuntu"]` in the same file: local distros left off the tab (never probed either). */
+export function parseHidden(text: string): string[] {
+  try {
+    const hide = (JSON.parse(text) as { hide?: unknown })?.hide;
+    return Array.isArray(hide) ? hide.filter((n): n is string => typeof n === "string") : [];
+  } catch {
+    return [];
+  }
 }
 
 
