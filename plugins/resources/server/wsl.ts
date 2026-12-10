@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { WslDistro, WslSnapshot } from "../shared/contracts";
 import { groupApps, parseDf, parseLinuxTop, parsePs, processName, topBy } from "./system";
+import { systemExe } from "./windows";
 
 const WSL_TIMEOUT_MS = 15_000;
 
@@ -13,7 +14,7 @@ const WSL_TIMEOUT_MS = 15_000;
  */
 export function wsl(args: string[], input?: string, timeoutMs = WSL_TIMEOUT_MS): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn("wsl.exe", args, {
+    const child = spawn(systemExe("wsl.exe"), args, {
       windowsHide: true,
       env: { ...process.env, WSL_UTF8: "1" },
     });

@@ -103,6 +103,15 @@ export function parseWinProbe(text: string): WinProbe {
   return { processes, disks, swap: swapTotal > 0 ? { totalBytes: swapTotal, usedBytes: swapUsed } : null };
 }
 
+/**
+ * A Windows system executable by full path: the daemon's PATH can lack System32 subfolders
+ * (seen: no WindowsPowerShell\v1.0 on a laptop), and a bare name then fails with ENOENT.
+ */
+export function systemExe(...parts: string[]): string {
+  const root = process.env.SystemRoot ?? process.env.windir ?? "C:\\Windows";
+  return path.win32.join(root, "System32", ...parts);
+}
+
 const PROBE_TIMEOUT_MS = 20_000;
 // with nobody looking at the screen the worker exits; the next probe starts a fresh one
 const IDLE_EXIT_MS = 90_000;
@@ -119,7 +128,7 @@ async function startWorker(): Promise<ChildProcessWithoutNullStreams> {
   const file = path.join(os.tmpdir(), "paseo-resources-probe.ps1");
   await writeFile(file, SCRIPT, "utf8");
   const child = spawn(
-    "powershell.exe",
+    systemExe("WindowsPowerShell", "v1.0", "powershell.exe"),
     ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", file],
     { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
   );
